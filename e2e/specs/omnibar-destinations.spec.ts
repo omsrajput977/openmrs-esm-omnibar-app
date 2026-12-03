@@ -4,7 +4,7 @@ import { OmnibarPage } from '../pages';
 
 test.beforeEach(async ({ page }) => {
   const omnibarPage = new OmnibarPage(page);
-  await omnibarPage.enableOmnibarFeatureFlag();
+  await omnibarPage.enableOmnibarOptIn();
 });
 
 test('Navigate to default Reference Application pages via /go and plain text', async ({ page }) => {
@@ -25,7 +25,7 @@ test('Navigate to default Reference Application pages via /go and plain text', a
 
   await test.step('Then the Ward page opens at /home/ward', async () => {
     await expect(page).toHaveURL(/\/spa\/home\/ward$/);
-    await expect(page.locator('[data-extension-id^="ward-view"]').first()).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Manage' })).toBeVisible();
   });
 
   await test.step('When I open the omnibar and type "appointments"', async () => {
