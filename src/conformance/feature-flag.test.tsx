@@ -2,7 +2,7 @@ import React from 'react';
 import { SWRConfig } from 'swr';
 import { act, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { getSessionStore as getRealSessionStore } from '@openmrs/esm-api';
 import { resetConfigSystem } from '@openmrs/esm-config';
 import { getAssignedExtensions, registerExtensionSlot, reset } from '@openmrs/esm-extensions';
@@ -139,8 +139,18 @@ const dispatchShortcut = (init: KeyboardEventInit) => {
   return event;
 };
 
+const renderFlagGatedSlots = () =>
+  render(
+    <SWRConfig value={{ provider: () => new Map(), dedupingInterval: 0 }}>
+      <ExtensionSlot name={topBarSlot} />
+      <ExtensionSlot name={chartDashboardSlot} state={{ basePath: chartBasePath }} />
+      <ExtensionSlot name={queryResultsDashboardSlot} state={{ patientUuid, patient }} />
+    </SWRConfig>,
+  );
+
 describe('omnibar feature flag (O3-6416)', () => {
   beforeAll(() => vi.stubGlobal('fetch', () => new Promise(() => {})));
+  afterAll(() => vi.unstubAllGlobals());
 
   beforeEach(() => {
     reset();
@@ -188,24 +198,38 @@ describe('omnibar feature flag (O3-6416)', () => {
     featureFlagsStore.setState({ flags: {} });
   });
 
-  it('declares the omnibar feature flag in routes.json, off by default', () => {
+  it('declares the omnibar feature flag in routes.json, off by default, and preserves an enabled flag on re-registration', async () => {
     const flag = featureFlagsStore.getState().flags.omnibar;
     expect(flag).toBeDefined();
     expect(flag.enabled).toBe(false);
-    expect(flag.label).toBeTruthy();
+    expect(flag.label).toBe('Omnibar');
     expect(flag.description).toBeTruthy();
     expect(getFeatureFlag('omnibar')).toBe(false);
+
+    await toggleOmnibarFlag(true);
+    expect(window.localStorage.getItem('openmrs:feature-flag:omnibar')).toBe('true');
+
+    // Reloading/re-registering the app must keep an implementer's enabled setting intact.
+    registerApp(omnibarPackage.name, omnibarRoutes);
+    expect(getFeatureFlag('omnibar')).toBe(true);
   });
 
-  it('excludes the top-bar omnibar and Query results extensions while the flag is off, and includes them when enabled', async () => {
+  it('excludes the top-bar omnibar and Query results extensions while off, includes them when enabled, and keeps internal slots registered', async () => {
     await flushExtensionStore();
 
     expect(getAssignedExtensions(topBarSlot)).toEqual([]);
     expect(getAssignedExtensions(chartDashboardSlot)).toEqual([]);
     expect(getAssignedExtensions(queryResultsDashboardSlot)).toEqual([]);
+    expect(getAssignedExtensions(providersSlot).map((extension) => extension.name)).toEqual([
+      'omnibar-patient-search-provider',
+      'omnibar-chart-lookup-provider',
+      'omnibar-destinations-provider',
+    ]);
+    expect(getAssignedExtensions(queryResultsSlot).map((extension) => extension.name)).toEqual([
+      'omnibar-chart-values-view',
+    ]);
 
-    setFeatureFlag('omnibar', true);
-    await flushExtensionStore();
+    await toggleOmnibarFlag(true);
 
     expect(getAssignedExtensions(topBarSlot).map((extension) => extension.name)).toEqual(['omnibar']);
     expect(getAssignedExtensions(chartDashboardSlot)).toEqual([
@@ -224,41 +248,38 @@ describe('omnibar feature flag (O3-6416)', () => {
     ]);
   });
 
-  it('renders nothing and ignores Ctrl+K, Cmd+K, and "/" while the flag is off by default', async () => {
-    await flushExtensionStore();
-    window.history.pushState({}, '', `${chartBasePath}/query-results`);
+  it.each(['field', 'icon'] as const)(
+    'renders nothing in %s mode (including direct Query results URLs) and ignores Ctrl+K, Cmd+K, and "/" while off',
+    async (appearance) => {
+      vi.mocked(useConfig<OmnibarConfig>).mockReturnValue({
+        ...(getDefaultsFromConfigSchema(configSchema) as OmnibarConfig),
+        appearance,
+      });
+      await flushExtensionStore();
+      window.history.pushState({}, '', `${chartBasePath}/query-results?q=cd4`);
 
-    render(
-      <SWRConfig value={{ provider: () => new Map(), dedupingInterval: 0 }}>
-        <ExtensionSlot name={topBarSlot} />
-        <ExtensionSlot name={chartDashboardSlot} state={{ basePath: chartBasePath }} />
-        <ExtensionSlot name={queryResultsDashboardSlot} state={{ patientUuid, patient }} />
-      </SWRConfig>,
-    );
+      renderFlagGatedSlots();
 
-    expect(screen.queryByRole('combobox')).not.toBeInTheDocument();
-    expect(screen.queryByRole('link', { name: 'Query results' })).not.toBeInTheDocument();
-    expect(screen.queryByText(/search .* chart from the search bar/i)).not.toBeInTheDocument();
+      expect(screen.queryByRole('combobox')).not.toBeInTheDocument();
+      expect(screen.queryByTestId('searchPatientIcon')).not.toBeInTheDocument();
+      expect(screen.queryByRole('link', { name: 'Query results' })).not.toBeInTheDocument();
+      expect(screen.queryByRole('heading', { name: 'Results for “cd4”' })).not.toBeInTheDocument();
+      expect(screen.queryByText(/search .* chart from the search bar/i)).not.toBeInTheDocument();
 
-    expect(dispatchShortcut({ key: 'k', ctrlKey: true }).defaultPrevented).toBe(false);
-    expect(dispatchShortcut({ key: 'k', metaKey: true }).defaultPrevented).toBe(false);
-    expect(dispatchShortcut({ key: '/' }).defaultPrevented).toBe(false);
+      expect(dispatchShortcut({ key: 'k', ctrlKey: true }).defaultPrevented).toBe(false);
+      expect(dispatchShortcut({ key: 'k', metaKey: true }).defaultPrevented).toBe(false);
+      expect(dispatchShortcut({ key: '/' }).defaultPrevented).toBe(false);
 
-    expect(screen.queryByRole('combobox')).not.toBeInTheDocument();
-  });
+      expect(screen.queryByRole('combobox')).not.toBeInTheDocument();
+    },
+  );
 
-  it('renders the top bar omnibar (with Ctrl/Cmd+K and "/") and Query results section when the flag is turned on, and hides them when turned off again', async () => {
+  it('renders the top bar omnibar (with Ctrl/Cmd+K and "/") and Query results section when turned on, and hides them when turned off again', async () => {
     const user = userEvent.setup();
     await flushExtensionStore();
     window.history.pushState({}, '', `${chartBasePath}/query-results`);
 
-    render(
-      <SWRConfig value={{ provider: () => new Map(), dedupingInterval: 0 }}>
-        <ExtensionSlot name={topBarSlot} />
-        <ExtensionSlot name={chartDashboardSlot} state={{ basePath: chartBasePath }} />
-        <ExtensionSlot name={queryResultsDashboardSlot} state={{ patientUuid, patient }} />
-      </SWRConfig>,
-    );
+    renderFlagGatedSlots();
 
     expect(screen.queryByRole('combobox')).not.toBeInTheDocument();
 
@@ -300,5 +321,33 @@ describe('omnibar feature flag (O3-6416)', () => {
     expect(dispatchShortcut({ key: 'k', ctrlKey: true }).defaultPrevented).toBe(false);
     expect(dispatchShortcut({ key: 'k', metaKey: true }).defaultPrevented).toBe(false);
     expect(dispatchShortcut({ key: '/' }).defaultPrevented).toBe(false);
+  });
+
+  it('renders the Query results heading for an active query only while the flag is enabled, and supports icon trigger mode', async () => {
+    const user = userEvent.setup();
+    vi.mocked(useConfig<OmnibarConfig>).mockReturnValue({
+      ...(getDefaultsFromConfigSchema(configSchema) as OmnibarConfig),
+      appearance: 'icon',
+    });
+    await flushExtensionStore();
+    window.history.pushState({}, '', `${chartBasePath}/query-results?q=cd4`);
+
+    renderFlagGatedSlots();
+    expect(screen.queryByTestId('searchPatientIcon')).not.toBeInTheDocument();
+    expect(screen.queryByRole('heading', { name: 'Results for “cd4”' })).not.toBeInTheDocument();
+
+    await toggleOmnibarFlag(true);
+
+    const iconTrigger = await screen.findByTestId('searchPatientIcon');
+    expect(screen.getByRole('heading', { name: 'Results for “cd4”' })).toBeInTheDocument();
+
+    await user.click(iconTrigger);
+    expect(screen.getByRole('combobox')).toHaveFocus();
+
+    await toggleOmnibarFlag(false);
+
+    await waitFor(() => expect(screen.queryByTestId('searchPatientIcon')).not.toBeInTheDocument());
+    expect(screen.queryByRole('combobox')).not.toBeInTheDocument();
+    expect(screen.queryByRole('heading', { name: 'Results for “cd4”' })).not.toBeInTheDocument();
   });
 });
